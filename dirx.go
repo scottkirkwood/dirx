@@ -2,18 +2,38 @@ package dirx
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path"
+	"os/user"
 	"path/filepath"
-	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
-// DirX is the main structure to perform DirX operations
+const maxSampleFiles = 64
+
+type devIno struct {
+	dev uint64
+	ino uint64
+}
+
+// groupKey uniquely identifies an aggregation bucket before/after extension merging.
+type groupKey struct {
+	mode  string
+	owner string
+	group string
+	date  string
+	ext   string
+}
+
+// DirX is the main structure to perform DirX operations.
 type DirX struct {
 	SkipHidden     bool
 	FollowLinks    bool
@@ -21,99 +41,325 @@ type DirX struct {
 	MaxDepth       int
 	Recurse        bool
 	SortBySize     bool
+	SortByExt      bool
 	NoCommas       bool
 
+	// Unix metadata grouping options (inspired by dirm)
+	GroupExt   bool
+	GroupMode  bool
+	GroupOwner bool
+	GroupGroup bool
+	GroupDate  bool
+
+	// Output and formatting options
+	ShowAvg      bool
+	ShowDate     bool
+	ShowFiles    bool
+	Wide         bool
+	ShowHeader   bool
+	ShowTotals   bool
+	ColorMode    string // "auto", "always", "never"
+	TermWidth    int    // 0 means auto-detect from terminal
+	ShowProgress bool
+	ProgressOut  io.Writer
+
+	// Summary counters
+	TotalFiles  int
+	TotalBytes  int64
+	TotalDirs   int
+	TotalHidden int
+
 	fileChan      chan File
-	dirChan       chan Dir
 	gatherFilesWg *sync.WaitGroup
 	fileWg        *sync.WaitGroup
-	stats         map[string]*Stats
-	sorted        []*Stats
-	extensionMap  map[string]string
+	readSem       chan struct{}
+
+	visitedMu   sync.Mutex
+	visitedDirs map[devIno]struct{}
+
+	uidCache map[uint32]string
+	gidCache map[uint32]string
+
+	stats        map[groupKey]*Stats
+	sorted       []*Stats
+	extensionMap map[string]string
+
+	// Live progress and thread-safe counters
+	dirsQueued  atomic.Int64
+	dirsDone    atomic.Int64
+	filesFound  atomic.Int64
+	bytesFound  atomic.Int64
+	dirsTotal   atomic.Int64
+	hiddenTotal atomic.Int64
+	currentDir  atomic.Value
 }
 
-// Dir is just the relative directory name
+// Dir tracks a directory to scan along with its relative path and depth from the scan root.
 type Dir struct {
 	dirname string
+	relDir  string
+	depth   int
 }
 
-// File is the filename plus some other bits of data
+// File holds discovered file metadata.
 type File struct {
 	filename string
 	size     int64
 	time     time.Time
+	mode     os.FileMode
+	uid      uint32
+	gid      uint32
+	hasMeta  bool
+	isExec   bool
 }
 
-// Stats keeps track of extension statistics
+// Stats keeps track of statistics for a grouped bucket of files.
 type Stats struct {
-	ext       string
-	firstFile string
-	count     int
-	bytes     int64
-	smallest  int64
-	largest   int64
-	oldest    time.Time
-	newest    time.Time
+	ext         string
+	exts        []string
+	mode        string
+	owner       string
+	group       string
+	date        string
+	firstFile   string
+	sampleFiles []string
+	hasExec     bool
+	count       int
+	bytes       int64
+	smallest    int64
+	largest     int64
+	oldest      time.Time
+	newest      time.Time
 }
 
-var (
-	extRx    = regexp.MustCompile(`.+\.([^.]+)$`)
-	hiddenRx = regexp.MustCompile(`^[.][^.]+$`)
-)
-
-// NewDirX creates a new empty DirX object
+// NewDirX creates a new empty DirX object.
 func NewDirX() *DirX {
-	return &DirX{
-		fileChan:      make(chan File),
-		dirChan:       make(chan Dir),
-		gatherFilesWg: &sync.WaitGroup{},
-		fileWg:        &sync.WaitGroup{},
-		stats:         make(map[string]*Stats),
-	}
+	dx := &DirX{}
+	dx.resetState()
+	return dx
 }
 
-// Scan gets filenames from a scanner
-func (dx *DirX) Scan(scanner *bufio.Scanner) (err error) {
-	close(dx.dirChan)
+func (dx *DirX) resetState() {
+	dx.fileChan = make(chan File, 256)
+	dx.gatherFilesWg = &sync.WaitGroup{}
+	dx.fileWg = &sync.WaitGroup{}
+	dx.readSem = make(chan struct{}, 32)
+	dx.visitedDirs = make(map[devIno]struct{})
+	dx.uidCache = make(map[uint32]string)
+	dx.gidCache = make(map[uint32]string)
+	dx.stats = make(map[groupKey]*Stats)
+	dx.sorted = nil
+	dx.TotalFiles = 0
+	dx.TotalBytes = 0
+	dx.TotalDirs = 0
+	dx.TotalHidden = 0
+	dx.dirsQueued.Store(0)
+	dx.dirsDone.Store(0)
+	dx.filesFound.Store(0)
+	dx.bytesFound.Store(0)
+	dx.dirsTotal.Store(0)
+	dx.hiddenTotal.Store(0)
+	dx.currentDir.Store("")
+}
+
+func (dx *DirX) effectiveGroupExt() bool {
+	if dx.GroupExt {
+		return true
+	}
+	return !dx.GroupMode && !dx.GroupOwner && !dx.GroupGroup && !dx.GroupDate
+}
+
+func (dx *DirX) effectiveShowFiles() bool {
+	return dx.ShowFiles || !dx.effectiveGroupExt()
+}
+
+func (dx *DirX) needsUnixMeta() bool {
+	return dx.GroupMode || dx.GroupOwner || dx.GroupGroup || dx.GroupDate || dx.ShowDate
+}
+
+// Scan gets filenames from a scanner (such as piped stdin).
+func (dx *DirX) Scan(scanner *bufio.Scanner) error {
+	dx.resetState()
+	var err error
+	dx.extensionMap, err = dx.makeExtensionMap()
+	if err != nil {
+		return err
+	}
+
+	prog := dx.startProgress()
+	defer prog.Stop()
+
 	dx.gatherFilesWg.Add(1)
 	go dx.gatherFiles(dx.fileChan)
 
 	for scanner.Scan() {
-		dx.fileChan <- File{filename: scanner.Text()}
-	}
-	close(dx.fileChan)
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		base := filepath.Base(line)
+		if dx.SkipHidden && isHiddenPath(line) {
+			dx.hiddenTotal.Add(1)
+			continue
+		}
+		dx.currentDir.Store(filepath.Dir(line))
 
-	dx.extensionMap, err = dx.makeExtensionMap()
-	if err != nil {
+		info, statErr := dx.statPath(line)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) && !dx.needsUnixMeta() {
+				dx.filesFound.Add(1)
+				dx.fileChan <- File{filename: line}
+				continue
+			}
+			close(dx.fileChan)
+			dx.gatherFilesWg.Wait()
+			return fmt.Errorf("stat %q: %w", line, statErr)
+		}
+		if info.IsDir() {
+			dx.dirsTotal.Add(1)
+			continue
+		}
+		if !dx.FollowLinks && info.Mode()&os.ModeSymlink != 0 {
+			// Skip symlinks pointing to directories when not following links.
+			if targetInfo, tErr := os.Stat(line); tErr == nil && targetInfo.IsDir() {
+				continue
+			}
+		}
+		f := fileFromInfo(line, base, info)
+		dx.filesFound.Add(1)
+		dx.bytesFound.Add(f.size)
+		dx.fileChan <- f
+	}
+	if err := scanner.Err(); err != nil {
+		close(dx.fileChan)
+		dx.gatherFilesWg.Wait()
 		return err
 	}
-	dx.stats = dx.combineSimilar()
-	dx.sorted = dx.toArray()
+
+	close(dx.fileChan)
+	dx.gatherFilesWg.Wait()
+
+	dx.finalizeStats()
 	return nil
 }
 
-// Go starts the operation from a certain path
-func (dx *DirX) Go(path string) (err error) {
-	dx.gatherFilesWg.Add(1)
-	go dx.gatherFiles(dx.fileChan)
+// Go starts the operation from a single root path.
+func (dx *DirX) Go(root string) error {
+	return dx.GoPaths([]string{root})
+}
 
-	go dx.recurseDir()
+// GoPaths starts the operation across one or more root paths.
+func (dx *DirX) GoPaths(roots []string) error {
+	if len(roots) == 0 {
+		roots = []string{"."}
+	}
+	dx.resetState()
 
-	dx.fileWg.Add(1)
-	dx.oneDir(Dir{dirname: path})
-
-	dx.fileWg.Wait()
-	close(dx.fileChan)
-	close(dx.dirChan)
-
-	dx.gatherFilesWg.Wait()
+	var err error
 	dx.extensionMap, err = dx.makeExtensionMap()
 	if err != nil {
 		return err
 	}
-	dx.stats = dx.combineSimilar()
-	dx.sorted = dx.toArray()
+
+	// Validate all root paths noisily before launching workers.
+	type rootTarget struct {
+		path string
+		info os.FileInfo
+	}
+	targets := make([]rootTarget, 0, len(roots))
+	for _, r := range roots {
+		info, statErr := os.Stat(r)
+		if statErr != nil {
+			return statErr
+		}
+		targets = append(targets, rootTarget{path: r, info: info})
+	}
+
+	prog := dx.startProgress()
+	defer prog.Stop()
+
+	dx.gatherFilesWg.Add(1)
+	go dx.gatherFiles(dx.fileChan)
+
+	multiRoot := len(targets) > 1
+	for _, t := range targets {
+		if !t.info.IsDir() {
+			f := fileFromInfo(t.path, filepath.Base(t.path), t.info)
+			dx.filesFound.Add(1)
+			dx.bytesFound.Add(f.size)
+			dx.fileChan <- f
+			continue
+		}
+		dx.markVisited(t.info)
+		relRoot := ""
+		if multiRoot {
+			relRoot = filepath.Clean(t.path)
+		}
+		dx.dirsQueued.Add(1)
+		dx.fileWg.Add(1)
+		go dx.oneDir(Dir{dirname: t.path, relDir: relRoot, depth: 0})
+	}
+
+	dx.fileWg.Wait()
+	close(dx.fileChan)
+	dx.gatherFilesWg.Wait()
+
+	dx.finalizeStats()
 	return nil
+}
+
+func (dx *DirX) statPath(p string) (os.FileInfo, error) {
+	if dx.FollowLinks {
+		return os.Stat(p)
+	}
+	return os.Lstat(p)
+}
+
+func (dx *DirX) markVisited(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return true
+	}
+	key := devIno{dev: uint64(st.Dev), ino: st.Ino}
+	dx.visitedMu.Lock()
+	defer dx.visitedMu.Unlock()
+	if _, seen := dx.visitedDirs[key]; seen {
+		return false
+	}
+	dx.visitedDirs[key] = struct{}{}
+	return true
+}
+
+func fileFromInfo(relPath, _ string, info os.FileInfo) File {
+	f := File{
+		filename: relPath,
+		size:     info.Size(),
+		time:     info.ModTime(),
+		mode:     info.Mode(),
+		hasMeta:  true,
+		isExec:   info.Mode().IsRegular() && (info.Mode().Perm()&0111 != 0),
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		f.uid = st.Uid
+		f.gid = st.Gid
+	}
+	return f
+}
+
+func (dx *DirX) finalizeStats() {
+	if dx.effectiveGroupExt() {
+		dx.stats = dx.combineSimilar()
+	}
+	dx.sorted = dx.toArray()
+	dx.TotalFiles = 0
+	dx.TotalBytes = 0
+	dx.TotalDirs = int(dx.dirsTotal.Load())
+	dx.TotalHidden = int(dx.hiddenTotal.Load())
+	for _, st := range dx.sorted {
+		sort.Strings(st.sampleFiles)
+		dx.TotalFiles += st.count
+		dx.TotalBytes += st.bytes
+	}
 }
 
 func (dx *DirX) toArray() []*Stats {
@@ -124,24 +370,61 @@ func (dx *DirX) toArray() []*Stats {
 	return ret
 }
 
-// combine similar, combines extensions like .jpg and .jpeg, .JPG
-func (dx *DirX) combineSimilar() map[string]*Stats {
-	exts := make(map[string][]string, len(dx.stats))
-	for key := range dx.stats {
-		toKey := dx.mapExt(key)
-		exts[toKey] = append(exts[toKey], key)
+// combineSimilar merges related extensions like .jpg, .jpeg, and .JPG within the same metadata bucket.
+func (dx *DirX) combineSimilar() map[groupKey]*Stats {
+	type bucketKey struct {
+		mode  string
+		owner string
+		group string
+		date  string
+		canon string
 	}
 
-	m := make(map[string]*Stats, len(dx.stats))
-	for key, stat := range dx.stats {
-		toKey := dx.mapExt(key)
-		newKey := strings.Join(exts[toKey], ", ")
-		m[newKey] = m[newKey].combineStats(stat) // TODO
+	buckets := make(map[bucketKey][]*Stats, len(dx.stats))
+	for k, stat := range dx.stats {
+		canon := dx.mapExt(k.ext)
+		bk := bucketKey{
+			mode:  k.mode,
+			owner: k.owner,
+			group: k.group,
+			date:  k.date,
+			canon: canon,
+		}
+		buckets[bk] = append(buckets[bk], stat)
+	}
+
+	m := make(map[groupKey]*Stats, len(buckets))
+	for bk, list := range buckets {
+		sort.Slice(list, func(i, j int) bool {
+			li, lj := strings.ToLower(list[i].ext), strings.ToLower(list[j].ext)
+			if li == lj {
+				return list[i].ext < list[j].ext
+			}
+			return li < lj
+		})
+
+		var combined *Stats
+		exts := make([]string, 0, len(list))
+		for _, st := range list {
+			exts = append(exts, st.ext)
+			combined = combined.combineStats(st)
+		}
+		combined.exts = exts
+		combined.ext = strings.Join(exts, ", ")
+
+		gk := groupKey{
+			mode:  bk.mode,
+			owner: bk.owner,
+			group: bk.group,
+			date:  bk.date,
+			ext:   combined.ext,
+		}
+		m[gk] = combined
 	}
 	return m
 }
 
-// fileTypes take from silver search (hg)
+// fileTypes taken from The Silver Searcher (ag) plus common image/video formats.
 var fileTypes = map[string][]string{
 	"as":       {"as", "mxml"}, // actionscript
 	"ada":      {"ada", "adb", "ads"},
@@ -227,7 +510,7 @@ var fileTypes = map[string][]string{
 	"flv":  {"flv", "f4v", "f4p", "f4a", "f4b"}, // flash
 }
 
-// makeExtensionMap makes a map of multiple extensions to one extension
+// makeExtensionMap makes a map of multiple extensions to one canonical extension.
 func (dx *DirX) makeExtensionMap() (map[string]string, error) {
 	m := map[string]string{}
 	for k, types := range fileTypes {
@@ -253,191 +536,408 @@ func (dx *DirX) makeExtensionMap() (map[string]string, error) {
 }
 
 func (dx *DirX) mapExt(ext string) string {
-	to, ok := dx.extensionMap[ext]
-	if ok {
+	if ext == "" {
+		return ""
+	}
+	if to, ok := dx.extensionMap[ext]; ok {
 		return to
 	}
-	ext = strings.ToLower(ext)
-	to, ok = dx.extensionMap[ext]
-	if ok {
+	lower := strings.ToLower(ext)
+	if to, ok := dx.extensionMap[lower]; ok {
 		return to
 	}
-	return ext
+	return lower
 }
 
-// Sort sorts the values with the given sort criteria.
+func (dx *DirX) extractExt(filename string) string {
+	base := filepath.Base(filename)
+	if dx.extensionMap != nil {
+		if _, ok := dx.extensionMap[base]; ok {
+			return base
+		}
+	}
+	trimmed := strings.TrimPrefix(base, ".")
+	idx := strings.LastIndexByte(trimmed, '.')
+	if idx <= 0 || idx == len(trimmed)-1 {
+		return ""
+	}
+	return trimmed[idx+1:]
+}
+
+// Sort sorts the values with the configured sort criteria.
 func (dx *DirX) Sort() {
 	sort.Slice(dx.sorted, func(i, j int) bool {
 		return dx.Less(dx.sorted[i], dx.sorted[j])
 	})
 }
 
-// Less returns true if a is less than b
+// Less returns true if a should appear before b.
 func (dx *DirX) Less(a, b *Stats) bool {
+	if dx.SortByExt {
+		return dx.compareKeys(a, b)
+	}
 	if dx.SortBySize {
-		if a.bytes == b.bytes {
-			return strings.ToLower(a.ext) < strings.ToLower(b.ext)
+		if a.bytes != b.bytes {
+			return a.bytes > b.bytes
 		}
+		if a.count != b.count {
+			return a.count > b.count
+		}
+		return dx.compareKeys(a, b)
+	}
+	if a.count != b.count {
+		return a.count > b.count
+	}
+	if a.bytes != b.bytes {
 		return a.bytes > b.bytes
 	}
-	if a.count == b.count {
-		return strings.ToLower(a.ext) < strings.ToLower(b.ext)
-	}
-	return a.count > b.count
+	return dx.compareKeys(a, b)
 }
 
-// gatherFiles needs to run in a goroutine and gathers statistics
-// over files in the fileChan
+func (dx *DirX) compareKeys(a, b *Stats) bool {
+	if a.date != b.date {
+		return a.date < b.date
+	}
+	if a.mode != b.mode {
+		return a.mode < b.mode
+	}
+	if a.owner != b.owner {
+		return a.owner < b.owner
+	}
+	if a.group != b.group {
+		return a.group < b.group
+	}
+	return strings.ToLower(a.ext) < strings.ToLower(b.ext)
+}
+
+func (dx *DirX) lookupOwner(uid uint32) string {
+	if name, ok := dx.uidCache[uid]; ok {
+		return name
+	}
+	idStr := strconv.FormatUint(uint64(uid), 10)
+	if u, err := user.LookupId(idStr); err == nil && u.Username != "" {
+		dx.uidCache[uid] = u.Username
+		return u.Username
+	}
+	dx.uidCache[uid] = idStr
+	return idStr
+}
+
+func (dx *DirX) lookupGroup(gid uint32) string {
+	if name, ok := dx.gidCache[gid]; ok {
+		return name
+	}
+	idStr := strconv.FormatUint(uint64(gid), 10)
+	if g, err := user.LookupGroupId(idStr); err == nil && g.Name != "" {
+		dx.gidCache[gid] = g.Name
+		return g.Name
+	}
+	dx.gidCache[gid] = idStr
+	return idStr
+}
+
+func formatUnixMode(mode os.FileMode) string {
+	var buf [10]byte
+	switch {
+	case mode.IsDir():
+		buf[0] = 'd'
+	case mode&os.ModeSymlink != 0:
+		buf[0] = 'l'
+	case mode&os.ModeNamedPipe != 0:
+		buf[0] = 'p'
+	case mode&os.ModeSocket != 0:
+		buf[0] = 's'
+	case mode&os.ModeDevice != 0:
+		if mode&os.ModeCharDevice != 0 {
+			buf[0] = 'c'
+		} else {
+			buf[0] = 'b'
+		}
+	default:
+		buf[0] = '-'
+	}
+
+	const rwx = "rwxrwxrwx"
+	perm := mode.Perm()
+	for i := 0; i < 9; i++ {
+		if perm&(1<<uint(8-i)) != 0 {
+			buf[1+i] = rwx[i]
+		} else {
+			buf[1+i] = '-'
+		}
+	}
+	if mode&os.ModeSetuid != 0 {
+		if buf[3] == 'x' {
+			buf[3] = 's'
+		} else {
+			buf[3] = 'S'
+		}
+	}
+	if mode&os.ModeSetgid != 0 {
+		if buf[6] == 'x' {
+			buf[6] = 's'
+		} else {
+			buf[6] = 'S'
+		}
+	}
+	if mode&os.ModeSticky != 0 {
+		if buf[9] == 'x' {
+			buf[9] = 't'
+		} else {
+			buf[9] = 'T'
+		}
+	}
+	return string(buf[:])
+}
+
+// gatherFiles runs in a single aggregator goroutine and collects statistics from fileChan.
 func (dx *DirX) gatherFiles(fileChan chan File) {
 	defer dx.gatherFilesWg.Done()
 
+	groupExt := dx.effectiveGroupExt()
+	sampleCap := maxSampleFiles
+	if dx.Wide {
+		sampleCap = 4096
+	}
+
 	for f := range fileChan {
-		parts := extRx.FindStringSubmatch(f.filename)
-		if len(parts) != 2 {
-			continue
+		var gk groupKey
+		if groupExt {
+			gk.ext = dx.extractExt(f.filename)
 		}
-		ext := parts[1]
-		stats, ok := dx.stats[ext]
+		if dx.GroupMode && f.hasMeta {
+			gk.mode = formatUnixMode(f.mode)
+		}
+		if dx.GroupOwner && f.hasMeta {
+			gk.owner = dx.lookupOwner(f.uid)
+		}
+		if dx.GroupGroup && f.hasMeta {
+			gk.group = dx.lookupGroup(f.gid)
+		}
+		if dx.GroupDate && !f.time.IsZero() {
+			gk.date = f.time.Local().Format("2006-01-02")
+		}
+
+		sampleName := f.filename
+		if f.isExec {
+			sampleName += "*"
+		}
+
+		stats, ok := dx.stats[gk]
 		if !ok {
 			stats = &Stats{
-				ext:      ext,
-				oldest:   f.time,
-				newest:   f.time,
-				smallest: 2e6,
+				ext:       gk.ext,
+				mode:      gk.mode,
+				owner:     gk.owner,
+				group:     gk.group,
+				date:      gk.date,
+				firstFile: f.filename,
+				smallest:  f.size,
+				largest:   f.size,
+				oldest:    f.time,
+				newest:    f.time,
 			}
+			dx.stats[gk] = stats
 		}
+
 		stats.count++
-		if stats.count == 1 {
-			stats.firstFile = f.filename
-		}
 		stats.bytes += f.size
+		if f.isExec {
+			stats.hasExec = true
+		}
+		if len(stats.sampleFiles) < sampleCap {
+			stats.sampleFiles = append(stats.sampleFiles, sampleName)
+		}
 		if f.size < stats.smallest {
 			stats.smallest = f.size
 		}
 		if f.size > stats.largest {
 			stats.largest = f.size
 		}
-		if f.time.After(stats.oldest) {
-			stats.oldest = f.time
-		}
-		if f.time.Before(stats.newest) {
-			stats.newest = f.time
-		}
-		dx.stats[ext] = stats
-	}
-}
-
-func (s *Stats) combineStats(stat *Stats) *Stats {
-	if s == nil {
-		return &Stats{
-			ext:       stat.ext,
-			firstFile: stat.firstFile,
-			count:     stat.count,
-			bytes:     stat.bytes,
-			smallest:  stat.smallest,
-			largest:   stat.largest,
-			oldest:    stat.oldest,
-			newest:    stat.newest,
-		}
-	}
-	s.count += stat.count
-	s.bytes += stat.bytes
-	s.ext = s.ext + ", " + stat.ext
-	if s.smallest < stat.smallest {
-		s.smallest = stat.smallest
-	}
-	if s.largest > stat.largest {
-		s.largest = stat.largest
-	}
-	if s.oldest.After(stat.oldest) {
-		s.oldest = stat.oldest
-	}
-	if s.newest.Before(stat.newest) {
-		s.newest = stat.newest
-	}
-	return s
-}
-
-// recurseDir performs a breadth first search over the folders by using
-// the dirChan and should run in a goroutine
-func (dx *DirX) recurseDir() {
-	for dir := range dx.dirChan {
-		go dx.oneDir(dir)
-	}
-}
-
-// oneDir emits File and Dir channels as it iterates over one directory
-func (dx *DirX) oneDir(dir Dir) {
-	defer dx.fileWg.Done()
-
-	files, err := os.ReadDir(dir.dirname)
-	if err != nil {
-		if !strings.Contains(err.Error(), "permission denied") {
-			fmt.Printf("Error: %v\n", err)
-		}
-		return
-	}
-	// Emit the folders
-	for _, f := range files {
-		d := Dir{dirname: path.Join(dir.dirname, f.Name())}
-		if f.IsDir() && dx.addFolder(d) {
-			dx.fileWg.Add(1)
-			dx.dirChan <- d
-		}
-	}
-	// Emit the files
-	for _, f := range files {
-		name := f.Name()
-		if !f.IsDir() && dx.addFile(name) {
-			i, _ := f.Info()
-			dx.fileChan <- File{
-				filename: name,
-				size:     i.Size(),
-				time:     i.ModTime(),
+		if !f.time.IsZero() {
+			if stats.oldest.IsZero() || f.time.Before(stats.oldest) {
+				stats.oldest = f.time
+			}
+			if stats.newest.IsZero() || f.time.After(stats.newest) {
+				stats.newest = f.time
 			}
 		}
 	}
 }
 
-func (dx *DirX) depthIsOk(dir Dir) bool {
-	if dx.Recurse && dx.MaxDepth <= 0 {
-		return true
+func (s *Stats) combineStats(stat *Stats) *Stats {
+	if s == nil {
+		cpSamples := make([]string, len(stat.sampleFiles))
+		copy(cpSamples, stat.sampleFiles)
+		return &Stats{
+			ext:         stat.ext,
+			mode:        stat.mode,
+			owner:       stat.owner,
+			group:       stat.group,
+			date:        stat.date,
+			firstFile:   stat.firstFile,
+			sampleFiles: cpSamples,
+			hasExec:     stat.hasExec,
+			count:       stat.count,
+			bytes:       stat.bytes,
+			smallest:    stat.smallest,
+			largest:     stat.largest,
+			oldest:      stat.oldest,
+			newest:      stat.newest,
+		}
 	}
-	depth := dir.depth()
-	if !dx.Recurse && depth > 0 {
-		return false
+	s.count += stat.count
+	s.bytes += stat.bytes
+	s.hasExec = s.hasExec || stat.hasExec
+	for _, sf := range stat.sampleFiles {
+		if len(s.sampleFiles) >= 4096 {
+			break
+		}
+		s.sampleFiles = append(s.sampleFiles, sf)
 	}
-	return dir.depth() < dx.MaxDepth
+	if stat.smallest < s.smallest {
+		s.smallest = stat.smallest
+	}
+	if stat.largest > s.largest {
+		s.largest = stat.largest
+	}
+	if !stat.oldest.IsZero() && (s.oldest.IsZero() || stat.oldest.Before(s.oldest)) {
+		s.oldest = stat.oldest
+	}
+	if !stat.newest.IsZero() && (s.newest.IsZero() || stat.newest.After(s.newest)) {
+		s.newest = stat.newest
+	}
+	return s
 }
 
-func (dx *DirX) filenameIsOk(fname string) bool {
-	if !dx.SkipHidden {
-		return true
+// oneDir reads a single directory using a bounded semaphore and spawns workers for subdirectories.
+func (dx *DirX) oneDir(dir Dir) {
+	defer func() {
+		dx.dirsDone.Add(1)
+		dx.fileWg.Done()
+	}()
+
+	if dir.relDir != "" {
+		dx.currentDir.Store(dir.relDir)
+	} else {
+		dx.currentDir.Store(dir.dirname)
 	}
-	return !hiddenRx.MatchString(fname)
+
+	dx.readSem <- struct{}{}
+	entries, err := os.ReadDir(dir.dirname)
+	<-dx.readSem
+
+	if err != nil {
+		if !errors.Is(err, os.ErrPermission) {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		}
+		return
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if dx.SkipHidden && isHiddenName(name) {
+			dx.hiddenTotal.Add(1)
+			continue
+		}
+
+		fullPath := filepath.Join(dir.dirname, name)
+		relPath := name
+		if dir.relDir != "" {
+			relPath = filepath.Join(dir.relDir, name)
+		}
+
+		isSymlink := entry.Type()&os.ModeSymlink != 0
+		var info os.FileInfo
+		var isDir bool
+
+		if isSymlink {
+			if dx.FollowLinks {
+				var statErr error
+				info, statErr = os.Stat(fullPath)
+				if statErr != nil {
+					// Broken symlink; report non-permission/non-missing or skip dangling link.
+					if !errors.Is(statErr, os.ErrNotExist) && !errors.Is(statErr, os.ErrPermission) {
+						fmt.Fprintf(os.Stderr, "Error: %v\n", statErr)
+					}
+					continue
+				}
+				isDir = info.IsDir()
+			} else {
+				// When not following symlinks, ignore symlinks to directories.
+				if targetInfo, tErr := os.Stat(fullPath); tErr == nil && targetInfo.IsDir() {
+					continue
+				}
+				var infoErr error
+				info, infoErr = entry.Info()
+				if infoErr != nil {
+					continue
+				}
+				isDir = false
+			}
+		} else {
+			isDir = entry.IsDir()
+			if !isDir {
+				var infoErr error
+				info, infoErr = entry.Info()
+				if infoErr != nil {
+					continue
+				}
+			}
+		}
+
+		if isDir {
+			dx.dirsTotal.Add(1)
+			child := Dir{
+				dirname: fullPath,
+				relDir:  relPath,
+				depth:   dir.depth + 1,
+			}
+			if !dx.depthIsOk(child) {
+				continue
+			}
+			if dx.FollowLinks {
+				if info == nil {
+					var statErr error
+					info, statErr = os.Stat(fullPath)
+					if statErr != nil {
+						continue
+					}
+				}
+				if !dx.markVisited(info) {
+					continue
+				}
+			}
+			dx.dirsQueued.Add(1)
+			dx.fileWg.Add(1)
+			go dx.oneDir(child)
+			continue
+		}
+
+		f := fileFromInfo(relPath, name, info)
+		dx.filesFound.Add(1)
+		dx.bytesFound.Add(f.size)
+		dx.fileChan <- f
+	}
 }
 
-func (dx *DirX) addFolder(dir Dir) bool {
-	if !dx.depthIsOk(dir) {
-		return false
+func (dx *DirX) depthIsOk(child Dir) bool {
+	if dx.MaxDepth > 0 {
+		return child.depth < dx.MaxDepth
 	}
-	if !dx.filenameIsOk(dir.baseName()) {
-		return false
-	}
-	return true
+	return dx.Recurse
 }
 
-func (dx *DirX) addFile(name string) bool {
-	return dx.filenameIsOk(name)
+func isHiddenName(name string) bool {
+	return name != "." && name != ".." && strings.HasPrefix(name, ".")
 }
 
-func (d Dir) depth() int {
-	if d.dirname == "." {
-		return 0
+func isHiddenPath(p string) bool {
+	cleaned := filepath.Clean(p)
+	for _, part := range strings.Split(cleaned, string(filepath.Separator)) {
+		if isHiddenName(part) {
+			return true
+		}
 	}
-	return 1 + strings.Count(d.dirname, "/")
-}
-
-func (d Dir) baseName() string {
-	return filepath.Base(d.dirname)
+	return false
 }
