@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -316,11 +315,10 @@ func (dx *DirX) statPath(p string) (os.FileInfo, error) {
 }
 
 func (dx *DirX) markVisited(info os.FileInfo) bool {
-	st, ok := info.Sys().(*syscall.Stat_t)
+	_, _, key, ok := extractSysStat(info)
 	if !ok {
 		return true
 	}
-	key := devIno{dev: uint64(st.Dev), ino: st.Ino}
 	dx.visitedMu.Lock()
 	defer dx.visitedMu.Unlock()
 	if _, seen := dx.visitedDirs[key]; seen {
@@ -339,10 +337,7 @@ func fileFromInfo(relPath, _ string, info os.FileInfo) File {
 		hasMeta:  true,
 		isExec:   info.Mode().IsRegular() && (info.Mode().Perm()&0111 != 0),
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		f.uid = st.Uid
-		f.gid = st.Gid
-	}
+	f.uid, f.gid, _, _ = extractSysStat(info)
 	return f
 }
 

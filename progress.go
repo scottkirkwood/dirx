@@ -6,32 +6,9 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
-	"unsafe"
 )
-
-type winsize struct {
-	Row    uint16
-	Col    uint16
-	Xpixel uint16
-	Ypixel uint16
-}
-
-func termSizeFd(fd uintptr) (cols int, ok bool) {
-	var ws winsize
-	_, _, errno := syscall.Syscall(
-		syscall.SYS_IOCTL,
-		fd,
-		uintptr(syscall.TIOCGWINSZ),
-		uintptr(unsafe.Pointer(&ws)),
-	)
-	if errno != 0 {
-		return 0, false
-	}
-	return int(ws.Col), true
-}
 
 func isTTYWriter(w io.Writer) bool {
 	f, ok := w.(*os.File)
